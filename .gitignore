@@ -1,0 +1,8 @@
+# Local runtime artifacts (contain machine-specific endpoint GUIDs / history)
+volume_schedule.log
+/volume_watch_state.json
+state/*.local.json
+*.bak*
+*_backup_*.xml
+__pycache__/
+*.pyc
