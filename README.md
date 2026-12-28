@@ -26,7 +26,8 @@ python volume_schedule.py --status         # read-only mute state of all endpoin
 python volume_schedule.py --apply          # apply today's due action
 python volume_schedule.py --apply-confirm  # confirm before restoring (timeout auto-applies)
 python volume_schedule.py --boot           # boot/wake: self-heal mute by time window
-python volume_schedule.py --watch          # resident guard (designed for pythonw.exe)
+python volume_schedule.py --watch          # resident guard (single instance per session)
+python volume_schedule.py --watch-start    # spawn detached watch guard and exit
 python volume_schedule.py --selftest       # toggle twice, then restore original
 python volume_schedule.py --mute           # force mute (does not touch state)
 python volume_schedule.py --unmute         # force unmute (does not touch state)
@@ -37,7 +38,9 @@ python volume_schedule.py --unmute         # force unmute (does not touch state)
 1. Scheduled task `音量-每日0800静音`: daily 08:00, action `"<python.exe>" "<path>\volume_schedule.py" --apply`.
 2. Scheduled task `音量-每日1800恢复`: daily 18:00, action `... --apply-confirm`.
 3. User startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`):
-   `"<pythonw.exe>" "<path>\volume_schedule.py" --watch`.
+   `"<pythonw.exe>" "<path>\volume_schedule.py" --watch-start`.
+
+`--watch-start` spawns a detached `pythonw.exe --watch` process (new process group, no console) so the guard survives the launcher's exit. A named mutex (`Local\VolumeScheduleWatch`) guarantees at most one guard per session. When the guard starts during mute hours, an ACTIVE endpoint that is still unmuted is caught up automatically.
 
 `volume_task_admin_setup.ps1` is an optional admin-only upgrade that switches the 08:00 task to `--boot` and adds Logon + Kernel-Power 107 (wake) triggers. It is not required when the user-level `--watch` guard is active.
 

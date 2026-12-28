@@ -15,6 +15,8 @@ Usage:
   python volume_schedule.py --apply       # apply today's due action
   python volume_schedule.py --apply-confirm  # confirm before today's due action; timeout auto-applies
   python volume_schedule.py --boot        # on boot/wake: auto-mute in 08-18, prompt to unmute after 18
+  python volume_schedule.py --watch       # resident guard (single instance per session)
+  python volume_schedule.py --watch-start # spawn detached watch guard and exit
   python volume_schedule.py --selftest    # toggle twice, then restore original
   python volume_schedule.py --mute        # force mute (does not touch state)
   python volume_schedule.py --unmute      # force unmute (does not touch state)
@@ -26,6 +28,7 @@ import argparse
 import ctypes
 import json
 import os
+import subprocess
 import sys
 import time
 import uuid
@@ -527,6 +530,41 @@ def write_watch_state(st):
     os.replace(tmp, WATCH_STATE_PATH)
 
 
+def acquire_watch_mutex():
+    """Keep at most one watch guard per Windows session."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [c_void_p, c_int, c_wchar_p]
+    kernel32.CreateMutexW.restype = c_void_p
+    handle = kernel32.CreateMutexW(None, False, "Local\\VolumeScheduleWatch")
+    if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle  # held for process lifetime; OS releases on exit
+
+
+def start_watch_detached():
+    """Spawn an independent watch process that survives its launcher.
+
+    Uses DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP so the guard is not
+    killed when the launching shell / task manager session terminates.
+    """
+    probe = acquire_watch_mutex()
+    if probe is None:
+        log("WATCH_SKIP another instance already running")
+        return 0
+    ctypes.windll.kernel32.CloseHandle(probe)
+    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    proc = subprocess.Popen(
+        [sys.executable, os.path.abspath(__file__), "--watch"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+        creationflags=flags,
+    )
+    log("WATCH_SPAWN pid=%d" % proc.pid)
+    return 0
+
+
 def do_watch():
     """Resident guard: mute newly-online ACTIVE endpoints during 08:00-17:59.
 
@@ -535,6 +573,10 @@ def do_watch():
     the scheduled script. Only brand-new endpoints are acted on; a manual
     unmute of an already-known endpoint is never overridden.
     """
+    mutex = acquire_watch_mutex()
+    if mutex is None:
+        log("WATCH_SKIP another instance already running")
+        return 0
     log("WATCH_START interval=%ds" % WATCH_INTERVAL_SEC)
     while True:
         now = datetime.now()
@@ -546,9 +588,22 @@ def do_watch():
                 actuals, states, ids, active_idx = snapshot()
                 handled = set(st["handled_ids"])
                 if not handled:
-                    # First pass after boot / day rollover: adopt live state
-                    # without touching it, so manual volume choices are kept.
+                    # First pass after boot / day rollover: adopt live state.
+                    # During mute hours, an ACTIVE endpoint that is unmuted
+                    # needs catching up (e.g. guard started after 08:00 while
+                    # display audio came online unmuted); otherwise keep hands
+                    # off so manual volume choices are preserved.
+                    in_mute_hours = MUTE_FROM_HOUR <= now.hour < UNMUTE_FROM_HOUR
                     for i in active_idx:
+                        if in_mute_hours and not actuals[i]:
+                            with AudioEndpoints() as eps:
+                                try:
+                                    eps.set_mute_at(i, True)
+                                    log("WATCH CATCHUP %s active=%s"
+                                        % (stamp, ids[i]))
+                                except RuntimeError as exc:
+                                    log("WATCH WARN %s SetMute %s failed: %s"
+                                        % (stamp, ids[i], exc))
                         handled.add(ids[i])
                     st["handled_ids"] = sorted(handled)
                     write_watch_state(st)
@@ -602,6 +657,7 @@ def main():
     group.add_argument("--apply-confirm", action="store_true")
     group.add_argument("--boot", action="store_true")
     group.add_argument("--watch", action="store_true")
+    group.add_argument("--watch-start", action="store_true")
     group.add_argument("--selftest", action="store_true")
     group.add_argument("--mute", action="store_true")
     group.add_argument("--unmute", action="store_true")
@@ -635,6 +691,8 @@ def main():
         return do_boot()
     if args.watch:
         return do_watch()
+    if args.watch_start:
+        return start_watch_detached()
     if args.apply_confirm and not confirm_action():
         return 0
     return do_apply()
