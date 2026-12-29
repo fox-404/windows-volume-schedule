@@ -42,6 +42,8 @@ python volume_schedule.py --unmute         # force unmute (does not touch state)
 
 `--watch-start` spawns a detached `pythonw.exe --watch` process (new process group, no console) so the guard survives the launcher's exit. A named mutex (`Local\VolumeScheduleWatch`) guarantees at most one guard per session. When the guard starts during mute hours, an ACTIVE endpoint that is still unmuted is caught up automatically.
 
+Additionally, `do_apply()` automatically calls `start_watch_detached()` whenever an inactive endpoint rejects `SetMute` or fails to hold the mute flag. Because the 08:00 scheduled task launches its own Python process outside any interactive agent session, the guard it spawns is not bound to that session's job object and stays resident until logoff.
+
 `volume_task_admin_setup.ps1` is an optional admin-only upgrade that switches the 08:00 task to `--boot` and adds Logon + Kernel-Power 107 (wake) triggers. It is not required when the user-level `--watch` guard is active.
 
 ## Memory & resource footprint

@@ -493,6 +493,13 @@ def do_apply():
                     log("WARN %s %s inactive endpoints not holding target=%s idx=%s ids=%s"
                           % (stamp, label, target, bad_inactive,
                              [ids[i] for i in bad_inactive]))
+                if target and (errors or bad_inactive):
+                    # An inactive endpoint that rejected SetMute can come
+                    # online unmuted hours later. Spawn the detached watch
+                    # guard from the scheduler's process tree (not from an
+                    # interactive agent session) so it survives and catches
+                    # that endpoint as soon as it becomes ACTIVE.
+                    start_watch_detached()
                 state[key] = True
                 write_state(state)
                 extra = " (after %d attempts)" % attempt if attempt > 1 else ""
