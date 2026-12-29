@@ -559,9 +559,14 @@ def start_watch_detached():
         log("WATCH_SKIP another instance already running")
         return 0
     ctypes.windll.kernel32.CloseHandle(probe)
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "python.exe":
+        sibling = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.exists(sibling):
+            exe = sibling
     flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     proc = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "--watch"],
+        [exe, os.path.abspath(__file__), "--watch"],
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
