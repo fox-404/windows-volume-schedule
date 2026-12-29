@@ -14,13 +14,13 @@ Usage:
   python volume_schedule.py --status      # read mute state of all endpoints (read only)
   python volume_schedule.py --apply       # apply today's due action
   python volume_schedule.py --apply-confirm  # confirm before today's due action; timeout auto-applies
+  python volume_schedule.py --login       # on logon: self-heal mute during 08-18, then exit
   python volume_schedule.py --boot        # on boot/wake: auto-mute in 08-18, prompt to unmute after 18
-  python volume_schedule.py --watch       # resident guard (single instance per session)
-  python volume_schedule.py --watch-start # spawn detached watch guard and exit
   python volume_schedule.py --selftest    # toggle twice, then restore original
   python volume_schedule.py --mute        # force mute (does not touch state)
   python volume_schedule.py --unmute      # force unmute (does not touch state)
 
+Every invocation checks the live state and exits; nothing stays resident.
 No third-party packages, no .NET compilation, no external binaries.
 """
 
@@ -28,7 +28,6 @@ import argparse
 import ctypes
 import json
 import os
-import subprocess
 import sys
 import time
 import uuid
@@ -37,7 +36,6 @@ from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(SCRIPT_DIR, "volume_schedule_state.json")
-WATCH_STATE_PATH = os.path.join(SCRIPT_DIR, "volume_watch_state.json")
 LOG_PATH = os.path.join(SCRIPT_DIR, "volume_schedule.log")
 
 
@@ -59,14 +57,15 @@ def log(message):
 MUTE_FROM_HOUR = 8
 UNMUTE_FROM_HOUR = 18
 CONFIRM_TIMEOUT_MS = 5 * 60 * 1000
-# The machine may be in Modern Standby (locked screen) exactly at :00, when
-# audio endpoints are transiently unavailable. Retry briefly to ride it out.
-APPLY_ATTEMPTS = 6
-APPLY_RETRY_DELAY_SEC = 10
-# Keep the resident guard lightweight: poll every 30s during mute hours,
-# and only every 5 minutes overnight (no COM calls outside 08:00-17:59).
-WATCH_INTERVAL_SEC = 30
-WATCH_IDLE_INTERVAL_SEC = 300
+# The machine may be locked / in Modern Standby at :00, when audio endpoints
+# are transiently unavailable. Extend the startup window and retry briefly.
+APPLY_ATTEMPTS = 10
+APPLY_RETRY_DELAY_SEC = 15
+# Wait for an interactive (unlocked) desktop before touching audio endpoints.
+# Nothing stays resident: the process just sleeps until logon, then checks and
+# exits. Cap the wait so a locked machine never leaves a process hanging.
+DESKTOP_WAIT_TIMEOUT_SEC = 30 * 60
+DESKTOP_WAIT_POLL_SEC = 10
 
 MB_YESNO = 0x0004
 MB_ICONQUESTION = 0x0020
@@ -370,6 +369,87 @@ def confirm_action(timeout_ms=CONFIRM_TIMEOUT_MS):
     return True
 
 
+def is_interactive_desktop():
+    """True when the current session has an unlocked interactive desktop.
+
+    OpenInputDesktop fails or returns the Winlogon desktop while locked /
+    at the logon screen. This avoids COM SetMute calls against audio endpoints
+    that are still inactive during Modern Standby.
+    """
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenInputDesktop.argtypes = [c_ulong, c_int, c_ulong]
+    user32.OpenInputDesktop.restype = c_void_p
+    user32.GetUserObjectInformationW.argtypes = [
+        c_void_p, c_int, c_void_p, c_ulong, POINTER(c_ulong)
+    ]
+    user32.GetUserObjectInformationW.restype = c_int
+    kernel32.CloseHandle.argtypes = [c_void_p]
+    kernel32.CloseHandle.restype = c_int
+    DESKTOP_READOBJECTS = 0x0001
+    UOI_NAME = 2
+    handle = user32.OpenInputDesktop(0, False, DESKTOP_READOBJECTS)
+    if not handle:
+        return False
+    try:
+        buf = ctypes.create_unicode_buffer(64)
+        needed = c_ulong()
+        ok = user32.GetUserObjectInformationW(
+            handle, UOI_NAME, buf, ctypes.sizeof(buf), byref(needed)
+        )
+        return bool(ok) and buf.value == "Default"
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def wait_for_interactive_desktop(label):
+    """Delay execution while the workstation is locked, until logon or timeout."""
+    started = time.monotonic()
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    if is_interactive_desktop():
+        return True
+    # Hide the console window if launched by the scheduled task via python.exe,
+    # so waiting on a locked desktop does not leave a black window on screen.
+    try:
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+    log("WAIT_DESKTOP %s %s locked/no interactive desktop; waiting up to %ds"
+        % (stamp, label, DESKTOP_WAIT_TIMEOUT_SEC))
+    while time.monotonic() - started < DESKTOP_WAIT_TIMEOUT_SEC:
+        time.sleep(DESKTOP_WAIT_POLL_SEC)
+        if is_interactive_desktop():
+            log("WAIT_DESKTOP %s %s desktop ready after %ds; proceeding"
+                % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), label,
+                   int(time.monotonic() - started)))
+            return True
+    log("WAIT_DESKTOP %s %s timeout after %ds; proceeding with current desktop"
+        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), label,
+           DESKTOP_WAIT_TIMEOUT_SEC))
+    return False
+
+
+def do_login():
+    """On logon: silently self-heal mute during 08:00-17:59, then exit.
+
+    No popup at any hour; evening restoration stays with the 18:00 task.
+    """
+    now = datetime.now()
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    hour = now.hour
+    if hour < MUTE_FROM_HOUR:
+        log("LOGIN %s before %02d:00, no action" % (stamp, MUTE_FROM_HOUR))
+        return 0
+    if hour >= UNMUTE_FROM_HOUR:
+        log("LOGIN %s after %02d:00, leaving unmute to 18:00 task"
+            % (stamp, UNMUTE_FROM_HOUR))
+        return 0
+    log("LOGIN %s checking live mute state" % stamp)
+    return do_apply()
+
+
 def do_boot():
     """On boot/wake: check time window, then auto-mute or prompt to unmute."""
     now = datetime.now()
@@ -493,13 +573,6 @@ def do_apply():
                     log("WARN %s %s inactive endpoints not holding target=%s idx=%s ids=%s"
                           % (stamp, label, target, bad_inactive,
                              [ids[i] for i in bad_inactive]))
-                if target and (errors or bad_inactive):
-                    # An inactive endpoint that rejected SetMute can come
-                    # online unmuted hours later. Spawn the detached watch
-                    # guard from the scheduler's process tree (not from an
-                    # interactive agent session) so it survives and catches
-                    # that endpoint as soon as it becomes ACTIVE.
-                    start_watch_detached()
                 state[key] = True
                 write_state(state)
                 extra = " (after %d attempts)" % attempt if attempt > 1 else ""
@@ -516,130 +589,6 @@ def do_apply():
     log("FAIL %s %s after %d attempts: %s"
           % (stamp, label, APPLY_ATTEMPTS, last_detail))
     return 1
-
-
-def read_watch_state(today):
-    try:
-        with open(WATCH_STATE_PATH, "r", encoding="utf-8") as handle:
-            st = json.load(handle)
-        if st.get("date") != today:
-            return {"date": today, "handled_ids": []}
-        st.setdefault("handled_ids", [])
-        return st
-    except (OSError, ValueError, AttributeError):
-        return {"date": today, "handled_ids": []}
-
-
-def write_watch_state(st):
-    tmp = WATCH_STATE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as handle:
-        json.dump(st, handle, ensure_ascii=False)
-    os.replace(tmp, WATCH_STATE_PATH)
-
-
-def acquire_watch_mutex():
-    """Keep at most one watch guard per Windows session."""
-    kernel32 = ctypes.windll.kernel32
-    kernel32.CreateMutexW.argtypes = [c_void_p, c_int, c_wchar_p]
-    kernel32.CreateMutexW.restype = c_void_p
-    handle = kernel32.CreateMutexW(None, False, "Local\\VolumeScheduleWatch")
-    if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
-        return None
-    return handle  # held for process lifetime; OS releases on exit
-
-
-def start_watch_detached():
-    """Spawn an independent watch process that survives its launcher.
-
-    Uses DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP so the guard is not
-    killed when the launching shell / task manager session terminates.
-    """
-    probe = acquire_watch_mutex()
-    if probe is None:
-        log("WATCH_SKIP another instance already running")
-        return 0
-    ctypes.windll.kernel32.CloseHandle(probe)
-    exe = sys.executable
-    if os.path.basename(exe).lower() == "python.exe":
-        sibling = os.path.join(os.path.dirname(exe), "pythonw.exe")
-        if os.path.exists(sibling):
-            exe = sibling
-    flags = 0x00000008 | 0x00000200  # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-    proc = subprocess.Popen(
-        [exe, os.path.abspath(__file__), "--watch"],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        close_fds=True,
-        creationflags=flags,
-    )
-    log("WATCH_SPAWN pid=%d" % proc.pid)
-    return 0
-
-
-def do_watch():
-    """Resident guard: mute newly-online ACTIVE endpoints during 08:00-17:59.
-
-    Fixes the case where an endpoint (e.g. display audio after wake) is
-    inactive at 08:00, comes online later with mute=False, and nothing re-runs
-    the scheduled script. Only brand-new endpoints are acted on; a manual
-    unmute of an already-known endpoint is never overridden.
-    """
-    mutex = acquire_watch_mutex()
-    if mutex is None:
-        log("WATCH_SKIP another instance already running")
-        return 0
-    log("WATCH_START interval=%ds" % WATCH_INTERVAL_SEC)
-    while True:
-        now = datetime.now()
-        try:
-            today = now.strftime("%Y-%m-%d")
-            stamp = now.strftime("%Y-%m-%d %H:%M:%S")
-            st = read_watch_state(today)
-            if MUTE_FROM_HOUR <= now.hour < UNMUTE_FROM_HOUR:
-                actuals, states, ids, active_idx = snapshot()
-                handled = set(st["handled_ids"])
-                if not handled:
-                    # First pass after boot / day rollover: adopt live state.
-                    # During mute hours, an ACTIVE endpoint that is unmuted
-                    # needs catching up (e.g. guard started after 08:00 while
-                    # display audio came online unmuted); otherwise keep hands
-                    # off so manual volume choices are preserved.
-                    in_mute_hours = MUTE_FROM_HOUR <= now.hour < UNMUTE_FROM_HOUR
-                    for i in active_idx:
-                        if in_mute_hours and not actuals[i]:
-                            with AudioEndpoints() as eps:
-                                try:
-                                    eps.set_mute_at(i, True)
-                                    log("WATCH CATCHUP %s active=%s"
-                                        % (stamp, ids[i]))
-                                except RuntimeError as exc:
-                                    log("WATCH WARN %s SetMute %s failed: %s"
-                                        % (stamp, ids[i], exc))
-                        handled.add(ids[i])
-                    st["handled_ids"] = sorted(handled)
-                    write_watch_state(st)
-                else:
-                    fresh = [i for i in active_idx if ids[i] not in handled]
-                    if fresh:
-                        for i in fresh:
-                            if not actuals[i]:
-                                with AudioEndpoints() as eps:
-                                    try:
-                                        eps.set_mute_at(i, True)
-                                        log("WATCH MUTE %s newly active=%s"
-                                            % (stamp, ids[i]))
-                                    except RuntimeError as exc:
-                                        log("WATCH WARN %s SetMute %s failed: %s"
-                                            % (stamp, ids[i], exc))
-                            handled.add(ids[i])
-                        st["handled_ids"] = sorted(handled)
-                        write_watch_state(st)
-        except Exception as exc:
-            log("WATCH ERROR %s %s"
-                % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exc))
-        delay = WATCH_INTERVAL_SEC if MUTE_FROM_HOUR <= now.hour < UNMUTE_FROM_HOUR else WATCH_IDLE_INTERVAL_SEC
-        time.sleep(delay)
 
 
 def do_selftest():
@@ -667,9 +616,8 @@ def main():
     group.add_argument("--status", action="store_true")
     group.add_argument("--apply", action="store_true")
     group.add_argument("--apply-confirm", action="store_true")
+    group.add_argument("--login", action="store_true")
     group.add_argument("--boot", action="store_true")
-    group.add_argument("--watch", action="store_true")
-    group.add_argument("--watch-start", action="store_true")
     group.add_argument("--selftest", action="store_true")
     group.add_argument("--mute", action="store_true")
     group.add_argument("--unmute", action="store_true")
@@ -699,12 +647,17 @@ def main():
         log("mute_now=%s endpoints=%d"
               % (all(states) if states else None, len(states)))
         return 0
+    # Scheduled / logon actions wait for an unlocked interactive desktop
+    # before touching audio endpoints or showing a confirmation popup.
+    if args.login or args.boot or args.apply or args.apply_confirm:
+        label = ("LOGIN" if args.login else
+                 "BOOT" if args.boot else
+                 "UNMUTE" if args.apply_confirm else "MUTE")
+        wait_for_interactive_desktop(label)
+    if args.login:
+        return do_login()
     if args.boot:
         return do_boot()
-    if args.watch:
-        return do_watch()
-    if args.watch_start:
-        return start_watch_detached()
     if args.apply_confirm and not confirm_action():
         return 0
     return do_apply()

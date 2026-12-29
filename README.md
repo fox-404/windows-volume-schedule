@@ -1,6 +1,6 @@
 # windows-volume-schedule
 
-Zero-dependency Windows daily volume mute scheduler with drift-heal and a lightweight resident guard.
+Zero-dependency Windows daily volume mute scheduler: **logon + scheduled, one-shot (no resident daemon)**.
 
 Pure Python standard library + `ctypes` COM calls. No third-party packages, no .NET compilation, no external binaries.
 
@@ -12,12 +12,14 @@ Pure Python standard library + `ctypes` COM calls. No third-party packages, no .
 | 18:00 - 23:59 | Confirm then restore sound (once per calendar day) |
 | 00:00 - 07:59 | Idle |
 
-## Why it is built this way
+## Design
 
-The original single-shot 08:00 task failed in real use for two reasons, both observed on Windows 11 with Modern Standby:
+Every invocation checks the live state, applies what is needed, and **exits**. Nothing stays resident; no polling loop, no background guard.
 
-1. **Locked screen / Modern Standby at 08:00**: the machine cycles in and out of standby (~33s), so `IAudioEndpointVolume::SetMute` can transiently fail. `do_apply()` now retries up to 6 times with 10s spacing and only requires ACTIVE endpoints to reach the target, while still setting inactive endpoints as a pre-emptive guard (so a device that comes online later is already muted).
-2. **Late-coming device ("false success")**: display audio can be inactive at 08:00 and come online hours later with `mute=False`, making the 08:00 "success" meaningless. `do_apply()` now checks **actual mute state** of ACTIVE endpoints instead of trusting the state-file flag, and logs `HEAL ... drifted; re-applying` when needed. A user-level `--watch` guard complements this by muting only **brand-new** ACTIVE endpoints that come online during 08:00–17:59; already-known endpoints manually unmuted by the user are never overridden.
+1. **Wait for an unlocked desktop**: scheduled/logon runs call `wait_for_interactive_desktop()` first. While the workstation is locked or in Modern Standby, `OpenInputDesktop` does not return the `Default` desktop, so the process sleeps (10 s poll, up to 30 min) and hides its console window instead of issuing `SetMute` against half-initialised audio endpoints. Once the desktop is ready, it checks and exits.
+2. **Extended startup window**: `APPLY_ATTEMPTS = 10`, `APPLY_RETRY_DELAY_SEC = 15` (up to ~2.5 min) to ride out transient COM failures around wake.
+3. **Self-healing on drift**: `do_apply()` reads the *actual* mute state of ACTIVE endpoints rather than trusting the state-file flag. If an endpoint (e.g. display audio) was inactive at 08:00 and comes online later with `mute=False`, the next trigger (logon or manual `--apply`) logs `HEAL ... drifted; re-applying` and fixes it.
+4. **Inactive endpoints are still set** as a pre-emptive guard against default-device switching; failures there are logged as `WARN` but do not fail the schedule.
 
 ## Commands
 
@@ -25,9 +27,8 @@ The original single-shot 08:00 task failed in real use for two reasons, both obs
 python volume_schedule.py --status         # read-only mute state of all endpoints
 python volume_schedule.py --apply          # apply today's due action
 python volume_schedule.py --apply-confirm  # confirm before restoring (timeout auto-applies)
-python volume_schedule.py --boot           # boot/wake: self-heal mute by time window
-python volume_schedule.py --watch          # resident guard (single instance per session)
-python volume_schedule.py --watch-start    # spawn detached watch guard and exit
+python volume_schedule.py --login          # on logon: silent mute self-heal in 08-18, then exit
+python volume_schedule.py --boot           # on boot/wake: auto-mute in 08-18, prompt to unmute after 18
 python volume_schedule.py --selftest       # toggle twice, then restore original
 python volume_schedule.py --mute           # force mute (does not touch state)
 python volume_schedule.py --unmute         # force unmute (does not touch state)
@@ -37,32 +38,21 @@ python volume_schedule.py --unmute         # force unmute (does not touch state)
 
 1. Scheduled task `音量-每日0800静音`: daily 08:00, action `"<python.exe>" "<path>\volume_schedule.py" --apply`.
 2. Scheduled task `音量-每日1800恢复`: daily 18:00, action `... --apply-confirm`.
-3. User startup (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run`):
-   `"<pythonw.exe>" "<path>\volume_schedule.py" --watch-start`.
+3. Logon entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` -> `VolumeScheduleLogin`):
+   `"<pythonw.exe>" "<path>\volume_schedule.py" --login`.
 
-`--watch-start` spawns a detached `pythonw.exe --watch` process (new process group, no console) so the guard survives the launcher's exit. A named mutex (`Local\VolumeScheduleWatch`) guarantees at most one guard per session. When the guard starts during mute hours, an ACTIVE endpoint that is still unmuted is caught up automatically.
+The logon entry is the user-level equivalent of an "At log on" trigger: it runs once when you sign in, silently heals mute if needed during 08:00–17:59, and immediately exits. Evening restoration is left to the 18:00 task (no popup on logon).
 
-Additionally, `do_apply()` automatically calls `start_watch_detached()` whenever an inactive endpoint rejects `SetMute` or fails to hold the mute flag. Because the 08:00 scheduled task launches its own Python process outside any interactive agent session, the guard it spawns is not bound to that session's job object and stays resident until logoff.
+`volume_task_admin_setup.ps1` is an optional admin-only upgrade that installs a native "At log on" task and adds wake triggers. It is not required for the setup above.
 
-`volume_task_admin_setup.ps1` is an optional admin-only upgrade that switches the 08:00 task to `--boot` and adds Logon + Kernel-Power 107 (wake) triggers. It is not required when the user-level `--watch` guard is active.
+## Resource footprint
 
-## Memory & resource footprint
-
-Measured on Windows 11 with `D:\program\anaconda\pythonw.exe --watch`:
-
-- Working set: **~30 MB**, private bytes: **~15 MB** (almost entirely Python interpreter baseline).
-- Active hours (08:00–17:59): poll every **30 s**; no COM calls or file writes when nothing changes.
-- Overnight (18:00–07:59): poll every **5 min**, no COM enumeration at all.
-- COM interfaces are released and `CoUninitialize()` is called every pass; `ctypes` function prototypes are cached at module level.
-- `log()` tolerates `sys.stdout is None` under `pythonw.exe`.
-
-The resident guard adds no third-party modules and keeps the working set essentially constant.
+No resident process. During a locked desktop the process only sleeps (10 s poll, zero COM calls), then performs one check and exits. Typical runtime: well under 1 s once the desktop is unlocked.
 
 ## Files
 
-- `volume_schedule.py` - main script (scheduler + self-heal + watch guard)
+- `volume_schedule.py` - main script (scheduler + desktop wait + drift-heal)
 - `volume_task_admin_setup.ps1` - optional admin task-upgrade script
 - `state/volume_schedule_state.json` - daily action state snapshot
-- `state/volume_watch_state.json` - sanitized watch-guard state (endpoint GUIDs replaced with placeholders)
 
 Personal audio endpoint GUIDs and the full runtime log are intentionally excluded from this repository.
