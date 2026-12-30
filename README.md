@@ -16,9 +16,10 @@ Pure Python standard library + `ctypes` COM calls. No third-party packages, no .
 
 Every invocation checks the live state, applies what is needed, and **exits**. Nothing stays resident; no polling loop, no background guard.
 
-1. **Wait for an unlocked desktop**: scheduled/logon runs call `wait_for_interactive_desktop()` first. While the workstation is locked or in Modern Standby, `OpenInputDesktop` does not return the `Default` desktop, so the process sleeps (10 s poll, up to 30 min) and hides its console window instead of issuing `SetMute` against half-initialised audio endpoints. Once the desktop is ready, it checks and exits.
+1. **Wait for an unlocked desktop**: scheduled/logon runs call `wait_for_interactive_desktop()` first. While the workstation is locked, `OpenInputDesktop` does not return the `Default` desktop, so the process sleeps (10 s poll, up to 30 min) and hides its console window instead of issuing `SetMute` against half-initialised audio endpoints.
 2. **Extended startup window**: `APPLY_ATTEMPTS = 10`, `APPLY_RETRY_DELAY_SEC = 15` (up to ~2.5 min) to ride out transient COM failures around wake.
-3. **Self-healing on drift**: `do_apply()` reads the *actual* mute state of ACTIVE endpoints rather than trusting the state-file flag. If an endpoint (e.g. display audio) was inactive at 08:00 and comes online later with `mute=False`, the next trigger (logon or manual `--apply`) logs `HEAL ... drifted; re-applying` and fixes it.
+3. **Bounded one-shot wait for late-coming endpoints**: in Modern Standby the desktop can still look interactive while display audio is inactive and rejects `SetMute` with `0x80070651`. When that happens during mute hours, `wait_for_inactive_endpoints()` keeps the scheduled task sleeping (read-only check every 20 s, up to 90 min, console hidden), mutes the endpoint as soon as it comes online, and exits. This is a bounded one-shot wait, **not** a resident daemon — crucial because Windows does not fire the logon Run entry on wake/unlock without a full sign-out and sign-in.
+4. **Self-healing on drift**: `do_apply()` reads the *actual* mute state of ACTIVE endpoints rather than trusting the state-file flag. If an endpoint still comes online unmuted, the next trigger (logon or manual `--apply`) logs `HEAL ... drifted; re-applying` and fixes it.
 4. **Inactive endpoints are still set** as a pre-emptive guard against default-device switching; failures there are logged as `WARN` but do not fail the schedule.
 
 ## Commands

@@ -66,6 +66,11 @@ APPLY_RETRY_DELAY_SEC = 15
 # exits. Cap the wait so a locked machine never leaves a process hanging.
 DESKTOP_WAIT_TIMEOUT_SEC = 30 * 60
 DESKTOP_WAIT_POLL_SEC = 10
+# When an inactive endpoint rejects SetMute at 08:00 (Modern Standby), the
+# scheduled task waits for that endpoint to come online, mutes it, and exits.
+# This is a bounded one-shot wait, not a resident daemon.
+ENDPOINT_WAIT_TIMEOUT_SEC = 90 * 60
+ENDPOINT_WAIT_POLL_SEC = 20
 
 MB_YESNO = 0x0004
 MB_ICONQUESTION = 0x0020
@@ -402,6 +407,16 @@ def is_interactive_desktop():
         kernel32.CloseHandle(handle)
 
 
+def hide_console_window():
+    """Hide the console if launched via python.exe by the scheduled task."""
+    try:
+        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
+        if hwnd:
+            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
+    except Exception:
+        pass
+
+
 def wait_for_interactive_desktop(label):
     """Delay execution while the workstation is locked, until logon or timeout."""
     started = time.monotonic()
@@ -410,12 +425,7 @@ def wait_for_interactive_desktop(label):
         return True
     # Hide the console window if launched by the scheduled task via python.exe,
     # so waiting on a locked desktop does not leave a black window on screen.
-    try:
-        hwnd = ctypes.windll.kernel32.GetConsoleWindow()
-        if hwnd:
-            ctypes.windll.user32.ShowWindow(hwnd, 0)  # SW_HIDE
-    except Exception:
-        pass
+    hide_console_window()
     log("WAIT_DESKTOP %s %s locked/no interactive desktop; waiting up to %ds"
         % (stamp, label, DESKTOP_WAIT_TIMEOUT_SEC))
     while time.monotonic() - started < DESKTOP_WAIT_TIMEOUT_SEC:
@@ -429,6 +439,62 @@ def wait_for_interactive_desktop(label):
         % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), label,
            DESKTOP_WAIT_TIMEOUT_SEC))
     return False
+
+
+def wait_for_inactive_endpoints(pending_idx, target, label):
+    """One-shot bounded wait for inactive endpoints that rejected SetMute.
+
+    Used when the 08:00 task runs during Modern Standby: display audio can be
+    inactive and refuse SetMute (0x80070651), then come online with mute=False
+    on wake. The scheduled task sleeps between read-only checks, mutes each
+    endpoint as soon as it becomes usable, and exits. No permanent daemon.
+    """
+    if not pending_idx:
+        return
+    hide_console_window()
+    started = time.monotonic()
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    log("WAIT_ENDPOINT %s %s pending=%s target=%s timeout=%ds"
+        % (stamp, label, sorted(pending_idx), target, ENDPOINT_WAIT_TIMEOUT_SEC))
+    while time.monotonic() - started < ENDPOINT_WAIT_TIMEOUT_SEC:
+        time.sleep(ENDPOINT_WAIT_POLL_SEC)
+        try:
+            actuals, states, ids, active_idx = snapshot()
+        except RuntimeError as exc:
+            log("WAIT_ENDPOINT WARN %s snapshot failed: %s"
+                % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), exc))
+            continue
+        remaining = []
+        for i in pending_idx:
+            if i >= len(actuals):
+                continue
+            if states[i] == DEVICE_STATE_ACTIVE and actuals[i] != target:
+                now_mute = None
+                try:
+                    with AudioEndpoints() as eps:
+                        eps.set_mute_at(i, target)
+                        now_mute = eps.get_mutes()[i]
+                except RuntimeError as exc:
+                    log("WAIT_ENDPOINT WARN %s SetMute %s failed: %s"
+                        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                           ids[i], exc))
+                if now_mute == target:
+                    log("WAIT_ENDPOINT MUTE %s active=%s target=%s"
+                        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                           ids[i], target))
+                if now_mute != target:
+                    remaining.append(i)
+            elif actuals[i] != target:
+                remaining.append(i)
+        pending_idx = remaining
+        if not pending_idx:
+            log("WAIT_ENDPOINT DONE %s all pending endpoints reached target=%s after %ds"
+                % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), target,
+                   int(time.monotonic() - started)))
+            return
+    log("WAIT_ENDPOINT TIMEOUT %s pending=%s after %ds"
+        % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), sorted(pending_idx),
+           ENDPOINT_WAIT_TIMEOUT_SEC))
 
 
 def do_login():
@@ -573,6 +639,11 @@ def do_apply():
                     log("WARN %s %s inactive endpoints not holding target=%s idx=%s ids=%s"
                           % (stamp, label, target, bad_inactive,
                              [ids[i] for i in bad_inactive]))
+                if target and (errors or bad_inactive):
+                    # Bounded one-shot wait: if the endpoint comes online after
+                    # wake, mute it before this task exits. No resident daemon.
+                    pending = sorted(set(e[0] for e in errors) | set(bad_inactive))
+                    wait_for_inactive_endpoints(pending, target, label)
                 state[key] = True
                 write_state(state)
                 extra = " (after %d attempts)" % attempt if attempt > 1 else ""
