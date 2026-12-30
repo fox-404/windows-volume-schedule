@@ -67,10 +67,10 @@ APPLY_RETRY_DELAY_SEC = 15
 DESKTOP_WAIT_TIMEOUT_SEC = 30 * 60
 DESKTOP_WAIT_POLL_SEC = 10
 # When an inactive endpoint rejects SetMute at 08:00 (Modern Standby), the
-# scheduled task waits for that endpoint to come online, mutes it, and exits.
-# This is a bounded one-shot wait, not a resident daemon.
-ENDPOINT_WAIT_TIMEOUT_SEC = 90 * 60
-ENDPOINT_WAIT_POLL_SEC = 20
+# scheduled task waits briefly for it, then lets the wake/unlock trigger do
+# the real catch-up. Kept below the task's 5-minute ExecutionTimeLimit.
+ENDPOINT_WAIT_TIMEOUT_SEC = 4 * 60
+ENDPOINT_WAIT_POLL_SEC = 15
 
 MB_YESNO = 0x0004
 MB_ICONQUESTION = 0x0020
@@ -441,6 +441,17 @@ def wait_for_interactive_desktop(label):
     return False
 
 
+def acquire_endpoint_wait_mutex():
+    """At most one bounded endpoint-wait per session; released on process exit."""
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.argtypes = [c_void_p, c_int, c_wchar_p]
+    kernel32.CreateMutexW.restype = c_void_p
+    handle = kernel32.CreateMutexW(None, False, "Local\\VolumeScheduleEndpointWait")
+    if handle and kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        return None
+    return handle
+
+
 def wait_for_inactive_endpoints(pending_idx, target, label):
     """One-shot bounded wait for inactive endpoints that rejected SetMute.
 
@@ -450,6 +461,10 @@ def wait_for_inactive_endpoints(pending_idx, target, label):
     endpoint as soon as it becomes usable, and exits. No permanent daemon.
     """
     if not pending_idx:
+        return
+    waiter_mutex = acquire_endpoint_wait_mutex()
+    if waiter_mutex is None:
+        log("WAIT_ENDPOINT SKIP %s another waiter already active" % label)
         return
     hide_console_window()
     started = time.monotonic()
@@ -590,6 +605,17 @@ def do_apply():
             actuals, states, ids, active_idx = snapshot()
             drifted = [i for i in active_idx if actuals[i] != target]
             if not drifted:
+                # Even when all ACTIVE endpoints look fine, an inactive endpoint
+                # that cannot hold the mute flag may come online moments after
+                # wake/unlock. Wait for it before exiting, so a wake-triggered
+                # run does not silently SKIP and miss a late-coming device.
+                bad_inactive = [i for i in range(len(actuals))
+                                if states[i] != DEVICE_STATE_ACTIVE
+                                and actuals[i] != target]
+                if target and bad_inactive:
+                    log("WAIT_ENDPOINT %s %s live state OK but inactive %s not holding target"
+                        % (stamp, label, bad_inactive))
+                    wait_for_inactive_endpoints(bad_inactive, target, label)
                 log("SKIP %s %s already applied today (live state OK)" % (stamp, label))
                 return 0
             log("HEAL %s %s flag=%s but active endpoints %s drifted; re-applying"

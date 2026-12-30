@@ -39,11 +39,16 @@ $loginTaskXml = @"
     <Description>登录及睡眠唤醒后按实际静音状态自愈；08:00-17:59 补静音，检查完即退出；日志见 volume_schedule.log</Description>
   </RegistrationInfo>
   <Triggers>
-    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
+    <SessionStateChangeTrigger>
+      <Enabled>true</Enabled>
+      <StateChange>8</StateChange>
+      <UserId>$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)</UserId>
+    </SessionStateChangeTrigger>
     <EventTrigger>
       <Enabled>true</Enabled>
       <Subscription>&lt;QueryList&gt;&lt;Query Id="0" Path="System"&gt;&lt;Select Path="System"&gt;$wakeSub&lt;/Select&gt;&lt;/Query&gt;&lt;/QueryList&gt;</Subscription>
     </EventTrigger>
+    <LogonTrigger><Enabled>true</Enabled></LogonTrigger>
   </Triggers>
   <Principals>
     <Principal id="Author">

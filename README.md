@@ -18,7 +18,8 @@ Every invocation checks the live state, applies what is needed, and **exits**. N
 
 1. **Wait for an unlocked desktop**: scheduled/logon runs call `wait_for_interactive_desktop()` first. While the workstation is locked, `OpenInputDesktop` does not return the `Default` desktop, so the process sleeps (10 s poll, up to 30 min) and hides its console window instead of issuing `SetMute` against half-initialised audio endpoints.
 2. **Extended startup window**: `APPLY_ATTEMPTS = 10`, `APPLY_RETRY_DELAY_SEC = 15` (up to ~2.5 min) to ride out transient COM failures around wake.
-3. **Bounded one-shot wait for late-coming endpoints**: in Modern Standby the desktop can still look interactive while display audio is inactive and rejects `SetMute` with `0x80070651`. When that happens during mute hours, `wait_for_inactive_endpoints()` keeps the scheduled task sleeping (read-only check every 20 s, up to 90 min, console hidden), mutes the endpoint as soon as it comes online, and exits. This is a bounded one-shot wait, **not** a resident daemon — crucial because Windows does not fire the logon Run entry on wake/unlock without a full sign-out and sign-in.
+3. **Wake / unlock trigger (essential)**: Windows does **not** fire the logon `Run` entry on screen unlock or sleep wake, so a logon-only setup misses display audio coming online after Modern Standby. Import `volume_wake_task.xml` (replace `S-1-5-21-REPLACE-WITH-YOUR-SID` with your SID) to create a user-level task `音量-唤醒解锁自愈` with three triggers: **session unlock**, **Kernel-Power 107 wake**, and **logon**. Action is `pythonw.exe volume_schedule.py --login`: during 08:00–17:59 it heals mute and exits in under a second; no popup in the evening. No admin rights required.
+4. **Bounded one-shot wait for late-coming endpoints**: in Modern Standby the desktop can still look interactive while display audio is inactive and rejects `SetMute` with `0x80070651`. When that happens during mute hours, `wait_for_inactive_endpoints()` keeps the scheduled task sleeping (read-only check every 15 s, up to 4 min, console hidden), staying below the 08:00 task's 5-minute `ExecutionTimeLimit`. A named mutex prevents overlapping waiters. This is a bounded one-shot wait, **not** a resident daemon.
 4. **Self-healing on drift**: `do_apply()` reads the *actual* mute state of ACTIVE endpoints rather than trusting the state-file flag. If an endpoint still comes online unmuted, the next trigger (logon or manual `--apply`) logs `HEAL ... drifted; re-applying` and fixes it.
 4. **Inactive endpoints are still set** as a pre-emptive guard against default-device switching; failures there are logged as `WARN` but do not fail the schedule.
 
@@ -41,8 +42,9 @@ python volume_schedule.py --unmute         # force unmute (does not touch state)
 2. Scheduled task `音量-每日1800恢复`: daily 18:00, action `... --apply-confirm`.
 3. Logon entry (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` -> `VolumeScheduleLogin`):
    `"<pythonw.exe>" "<path>\volume_schedule.py" --login`.
+4. Import `volume_wake_task.xml` for the **unlock + wake + logon** trigger (recommended; covers lock-screen wake, which the Run entry cannot).
 
-The logon entry is the user-level equivalent of an "At log on" trigger: it runs once when you sign in, silently heals mute if needed during 08:00–17:59, and immediately exits. Evening restoration is left to the 18:00 task (no popup on logon).
+All entries are one-shot: check, act if needed, exit. Evening restoration is left to the 18:00 task (no popup on logon/unlock).
 
 `volume_task_admin_setup.ps1` is an optional admin-only upgrade that installs a native "At log on" task and adds wake triggers. It is not required for the setup above.
 
@@ -53,6 +55,7 @@ No resident process. During a locked desktop the process only sleeps (10 s poll,
 ## Files
 
 - `volume_schedule.py` - main script (scheduler + desktop wait + drift-heal)
+- `volume_wake_task.xml` - user-level task definition for unlock / wake / logon triggers (SID placeholder)
 - `volume_task_admin_setup.ps1` - optional admin task-upgrade script
 - `state/volume_schedule_state.json` - daily action state snapshot
 
