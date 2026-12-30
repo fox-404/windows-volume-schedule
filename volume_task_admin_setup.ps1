@@ -41,7 +41,7 @@ $loginTaskXml = @"
   <Triggers>
     <SessionStateChangeTrigger>
       <Enabled>true</Enabled>
-      <StateChange>8</StateChange>
+      <StateChange>SessionUnlock</StateChange>
       <UserId>$([Security.Principal.WindowsIdentity]::GetCurrent().User.Value)</UserId>
     </SessionStateChangeTrigger>
     <EventTrigger>
