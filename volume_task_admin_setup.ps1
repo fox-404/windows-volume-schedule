@@ -82,10 +82,10 @@ $loginTaskXml = @"
   </Actions>
 </Task>
 "@
-Register-ScheduledTask -TaskName '音量-登录唤醒自愈' -Xml $loginTaskXml -Force | Out-Null
+Register-ScheduledTask -TaskName 'VolumeWakeUnlockGuard' -Xml $loginTaskXml -Force | Out-Null
 
 Write-Host '注册完成。当前登录自愈任务定义：' -ForegroundColor Green
-$t = Get-ScheduledTask -TaskName '音量-登录唤醒自愈'
+$t = Get-ScheduledTask -TaskName 'VolumeWakeUnlockGuard'
 $t.Actions | ForEach-Object { Write-Host ('  ACTION: ' + $_.Execute + ' ' + $_.Arguments) }
 $t.Triggers | ForEach-Object {
     Write-Host ('  TRIGGER: ' + $_.CimClass.CimClassName + ' Enabled=' + $_.Enabled)
